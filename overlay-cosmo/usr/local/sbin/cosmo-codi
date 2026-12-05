@@ -30,8 +30,18 @@ device "Cosmo silver key", for the desktop to bind.
 
 Control: write a line to /run/cosmo-codi.cmd ("wake", "time", "battery",
 "usb", "reset", "raw <cmd> <hex payload>").
+
+Calls (only with a modem; without ModemManager or without a modem nothing
+here is active): when ModemManager reports a voice call, the cover display
+shows it (incoming, dialling, active) with the lid shut. The upper cover
+key (KEY_PROG1) answers an incoming call, the silver key too, and the lower
+cover key (gpio-keys KEY_PROG3) hangs up. Numbers dialled on the cover
+display are placed through ModemManager. The cover display's contact list
+and call list are filled from cosmo-phone's data (contacts.vcf and
+history.jsonl) when those files exist. Calls are followed by ModemManager's
+D-Bus signals, not by polling.
 """
-import os, sys, time, struct, select, termios, signal, subprocess, errno, fcntl, mmap
+import os, sys, time, struct, select, termios, signal, subprocess, errno, fcntl, mmap, glob, json, threading
 
 TTY = "/dev/ttyS1"
 RESET_GPIO = "77"
@@ -46,6 +56,7 @@ KEYBOARD = "Integrated keyboard"
 EV_KEY, EV_SW, SW_LID, KEY_PROG1 = 1, 5, 0, 148
 EVIOCGSW_1 = 0x8001451B           # EVIOCGSW(1): switch state bits 0-7
 KEY_PROG2, BUS_VIRTUAL, EV_SYN = 149, 6, 0
+KEY_PROG3 = 202                   # lower cover key (gpio-keys)
 UI_SET_EVBIT, UI_SET_KEYBIT, UI_DEV_CREATE = 0x40045564, 0x40045565, 0x5501
 ST32_SET_LOCK = 45                # STM32 request on a silver key press
 SEQ = 1234
@@ -67,6 +78,17 @@ INFO_SCREEN_OFF_TIMEOUT = 131
 COVER_STATE = 121          # sent by stock on lid close: 1, 0, 1
 SYNC_SYS_SLEEP_STATUS = 143
 SYNC_RIGHT_USB_OTG_STATUS = 144   # u16 type: 0 left, 1, 2 (stock F14: 2 then 1)
+MTK_DATA_CHANGE_ALERT = 126  # to the STM32: u32 type, u32 data1 (stock: 1, 0 after a call)
+MTK_CALL_INFO = 103       # to the STM32: u32 modem, u32 action, str id, str name, str msisdn, u32 icon
+ST32_ACTION_CALL = 53      # from the STM32: u32 action (0 dial), u32 sim, u32 line, u32 type, str msisdn, ...
+ST32_GET_CALL_HISTORY = 96      # from the STM32: u32 index of the first entry wanted
+ST32_GET_CONTACTS = 97          # from the STM32: u32 index (100000: only asks whether there are any)
+MTK_CONTACT_INFO = 98           # to the STM32: str id, u32 total, u32 batch, str name, str msisdn
+MTK_CALL_HISTORY_INFO = 99      # to the STM32: u32 id, u32 total, u32 batch, str name, str msisdn,
+                                # u32 day, month, year, hour, minute, second, tz, state
+BATCH = 10                      # entries per request, as Gemian codi-app answers
+PHONE_DATA = "/home/*/.local/share/cosmo-phone"   # cosmo-phone: contacts.vcf, history.jsonl
+CALL_IDLE, CALL_INCOMING, CALL_ACTIVE, CALL_OUTGOING = 0, 1, 2, 13   # MTK_CALL_INFO action
 
 def log(*a):
     print(*a, flush=True)
@@ -150,6 +172,201 @@ class SilverKey:
         for value in (1, 0):
             os.write(self.fd, EVENT.pack(0, 0, EV_KEY, KEY_PROG2, value))
             os.write(self.fd, EVENT.pack(0, 0, EV_SYN, 0, 0))
+
+def cstr(text):
+    b = text.encode("utf-8")
+    return u32(len(b)) + b
+
+
+def rstr(buf, off):
+    n = struct.unpack_from(">I", buf, off)[0]
+    return buf[off + 4:off + 4 + n].decode("utf-8", "replace"), off + 4 + n
+
+
+def phone_file(name):
+    # The newest copy of a cosmo-phone data file among the home directories.
+    found = glob.glob(os.path.join(PHONE_DATA, name))
+    return max(found, key=os.path.getmtime) if found else None
+
+
+def phone_contacts():
+    """(name, number) pairs from cosmo-phone's contacts.vcf (FN and TEL lines)."""
+    path = phone_file("contacts.vcf")
+    out = []
+    if path is None:
+        return out
+    try:
+        text = open(path, encoding="utf-8", errors="replace").read()
+    except OSError:
+        return out
+    name = number = ""
+    for line in text.splitlines():
+        key, _, value = line.partition(":")
+        key = key.split(";")[0].upper()
+        if key == "BEGIN":
+            name = number = ""
+        elif key == "FN":
+            name = value.strip()
+        elif key == "TEL" and not number:
+            number = "".join(c for c in value if c.isdigit() or c in "+*#")
+        elif key == "END" and number:
+            out.append((name or number, number))
+    out.sort(key=lambda c: c[0].casefold())
+    return out
+
+
+def phone_history():
+    """Calls from cosmo-phone's history.jsonl, newest first: (time, number, state),
+    state as the cover display wants it: 0 missed, 1 received, 2 dialled."""
+    path = phone_file("history.jsonl")
+    out = []
+    if path is None:
+        return out
+    try:
+        lines = open(path, encoding="utf-8", errors="replace").read().splitlines()
+    except OSError:
+        return out
+    for line in lines:
+        try:
+            rec = json.loads(line)
+            number = str(rec["number"])
+            when = float(rec["t"])
+        except (ValueError, KeyError, TypeError):
+            continue
+        if not number:
+            continue
+        if rec.get("dir") == "out":
+            state = 2
+        else:
+            state = 1 if rec.get("answered") else 0
+        out.append((when, number, state))
+    out.reverse()
+    return out
+
+
+def contact_frames(index):
+    # Answers as Gemian codi-app gives them.
+    if index == 100000:
+        return [cstr("0") + u32(0) + u32(100000) + cstr("") + cstr("")]
+    contacts = phone_contacts()
+    if len(contacts) < index:
+        return [cstr("0") + u32(0) + u32(BATCH) + cstr("") + cstr("")]
+    return [cstr(str(index + i)) + u32(len(contacts)) + u32(BATCH) + cstr(name) + cstr(number)
+            for i, (name, number) in enumerate(contacts[index:index + BATCH])]
+
+
+def history_frames(index):
+    history = phone_history()
+    names = {number: name for name, number in phone_contacts()}
+    out = []
+    for i, (when, number, state) in enumerate(history[index:index + BATCH]):
+        t = time.localtime(when)
+        out.append(u32(i) + u32(len(history)) + u32(BATCH) + cstr(names.get(number, number))
+                   + cstr(number) + u32(t.tm_mday) + u32(t.tm_mon) + u32(t.tm_year)
+                   + u32(t.tm_hour) + u32(t.tm_min) + u32(t.tm_sec) + u32(0) + u32(state))
+    return out
+
+
+# ModemManager call states (MMCallState) and directions
+MM_DIALING, MM_RINGING_OUT, MM_RINGING_IN, MM_ACTIVE, MM_HELD = 1, 2, 3, 4, 5
+COVER_ACTION = {MM_RINGING_IN: CALL_INCOMING, MM_DIALING: CALL_OUTGOING,
+                MM_RINGING_OUT: CALL_OUTGOING, MM_ACTIVE: CALL_ACTIVE, MM_HELD: CALL_ACTIVE}
+
+
+class Calls:
+    """ModemManager voice calls over the system D-Bus. ModemManager's
+    signals are received on a thread of their own; each one writes a byte
+    to a pipe the main loop waits on, and the main loop then reads the
+    call state. Nothing is polled."""
+    MM = "org.freedesktop.ModemManager1"
+
+    def __init__(self):
+        from gi.repository import Gio, GLib
+        self.Gio, self.GLib = Gio, GLib
+        self.bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        self.ok = True              # ModemManager reachable at the last look
+        self.rfd, self.wfd = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+        none = Gio.DBusSignalFlags.NONE
+        for iface, member in ((self.MM + ".Modem.Voice", "CallAdded"),
+                              (self.MM + ".Modem.Voice", "CallDeleted"),
+                              (self.MM + ".Call", "StateChanged"),
+                              ("org.freedesktop.DBus.ObjectManager", "InterfacesAdded"),
+                              ("org.freedesktop.DBus.ObjectManager", "InterfacesRemoved")):
+            self.bus.signal_subscribe(self.MM, iface, member, None, None, none,
+                                      self._changed)
+        # ModemManager starting or stopping
+        self.bus.signal_subscribe("org.freedesktop.DBus", "org.freedesktop.DBus",
+                                  "NameOwnerChanged", "/org/freedesktop/DBus",
+                                  self.MM, none, self._changed)
+        threading.Thread(target=GLib.MainLoop().run, daemon=True).start()
+
+    def _changed(self, *args):
+        try:
+            os.write(self.wfd, b"x")
+        except OSError:
+            pass                    # pipe full: a look is already due
+
+    def drain(self):
+        try:
+            while os.read(self.rfd, 256):
+                pass
+        except BlockingIOError:
+            pass
+
+    def _call(self, path, iface, method, args=None, reply=None, timeout=2000):
+        rt = self.GLib.VariantType.new(reply) if reply else None
+        r = self.bus.call_sync(self.MM, path, iface, method, args, rt,
+                               self.Gio.DBusCallFlags.NO_AUTO_START, timeout, None)
+        return r.unpack() if r is not None else None
+
+    def modems(self):
+        objs = self._call("/org/freedesktop/ModemManager1", "org.freedesktop.DBus.ObjectManager",
+                          "GetManagedObjects", reply="(a{oa{sa{sv}}})")[0]
+        return [(p, i[self.MM + ".Modem.Voice"]) for p, i in objs.items()
+                if self.MM + ".Modem.Voice" in i]
+
+    def current(self):
+        """(path, state, number) of the call that matters most, or None"""
+        best = None
+        try:
+            for _, voice in self.modems():
+                for path in voice.get("Calls", []):
+                    props = self._call(path, "org.freedesktop.DBus.Properties", "GetAll",
+                                       self.GLib.Variant("(s)", (self.MM + ".Call",)),
+                                       "(a{sv})")[0]
+                    st = int(props.get("State", 0))
+                    if st not in COVER_ACTION:
+                        continue
+                    rank = 0 if st == MM_RINGING_IN else 1
+                    if best is None or rank < best[0]:
+                        best = (rank, path, st, str(props.get("Number", "")))
+        except Exception as e:
+            # Not running or not answering: say so once. NO_AUTO_START keeps
+            # this from starting ModemManager; its start is signalled.
+            if self.ok:
+                log("calls: ModemManager not reachable:", e)
+            self.ok = False
+            return None
+        if not self.ok:
+            log("calls: ModemManager reachable")
+        self.ok = True
+        return best[1:] if best else None
+
+    def accept(self, path):
+        self._call(path, self.MM + ".Call", "Accept", timeout=10000)
+
+    def hangup(self, path):
+        self._call(path, self.MM + ".Call", "Hangup", timeout=10000)
+
+    def dial(self, number):
+        modems = self.modems()
+        if not modems:
+            raise RuntimeError("no modem with voice support")
+        path = self._call(modems[0][0], self.MM + ".Modem.Voice", "CreateCall",
+                          self.GLib.Variant("(a{sv})", ({"number": self.GLib.Variant("s", number)},)),
+                          "(o)", timeout=10000)[0]
+        self._call(path, self.MM + ".Call", "Start", timeout=30000)
+
 
 class Link:
     def __init__(self):
@@ -322,14 +539,40 @@ class Link:
     def handle(self, cmd, payload):
         if cmd == ST32_SET_LOCK:
             log("silver key, payload", payload.hex(" "))
-            if self.silver is not None:
+            ring = getattr(self, "ringing", None)
+            if ring is not None and getattr(self, "calls", None) is not None:
+                log("silver key: answer")
+                try:
+                    self.calls.accept(ring)
+                except Exception as e:
+                    log("answer failed:", e)
+            elif self.silver is not None:
                 self.silver.press()
+        elif cmd == ST32_ACTION_CALL and len(payload) >= 20:
+            action = struct.unpack_from(">I", payload, 0)[0]
+            number, _ = rstr(payload, 16)
+            log("cover call action %d (%d digits)" % (action, sum(c.isdigit() for c in number)))
+            calls = getattr(self, "calls", None)
+            if action == 0 and number and calls is not None:
+                try:
+                    calls.dial(number)
+                except Exception as e:
+                    log("cover dial failed:", e)
+        elif cmd in (ST32_GET_CONTACTS, ST32_GET_CALL_HISTORY) and len(payload) >= 4:
+            index = struct.unpack_from(">I", payload, 0)[0]
+            if cmd == ST32_GET_CONTACTS:
+                reply, frames = MTK_CONTACT_INFO, contact_frames(index)
+            else:
+                reply, frames = MTK_CALL_HISTORY_INFO, history_frames(index)
+            for body in frames:
+                self.send(reply, body)
         elif cmd in REPLIES:
             reply, build = REPLIES[cmd]
             self.send(reply, build())
         elif cmd not in QUIET and cmd not in self.unknown:
             self.unknown.add(cmd)
-            log("unanswered request %d payload %s" % (cmd, payload.hex(" ")))
+            # The payload can hold a caller's number: log its size only.
+            log("unanswered request %d (%d bytes)" % (cmd, len(payload)))
 
     def wake(self):
         # Stock lid-close sequence; the STM32 then lights the cover display
@@ -431,6 +674,15 @@ def main():
         log("no silver key input:", e)
     reset_stm32()
     log("stm32 reset, link open on", TTY)
+    try:
+        link.calls = Calls()
+    except Exception as e:
+        link.calls = None
+        log("no call support on the cover:", e)
+    call = None             # (path, state, number) last seen
+    shown = CALL_IDLE       # what the cover display shows now
+    shown_number = ""       # number of the call shown; the idle message repeats it
+    look = True             # read the call state on the next pass
     ctl = open_ctl()
     lid = open_input(LID)
     keys = open_input(PMIC_KEYS)
@@ -440,8 +692,9 @@ def main():
         keyboard_inhibit(lid_shut)
 
     def lid_changed(closed):
-        nonlocal lid_shut
+        nonlocal lid_shut, look
         lid_shut = closed
+        look = True                 # a call is shown only with the lid shut
         keyboard_inhibit(closed)
         if closed:
             link.wake()
@@ -455,9 +708,31 @@ def main():
     ctlbuf = b""
     while True:
         fds = [link.fd, ctl] + [f for f in (lid, keys) if f is not None]
+        if link.calls is not None:
+            fds.append(link.calls.rfd)
         r, _, _ = select.select(fds, [], [], 5)
+        if link.calls is not None and link.calls.rfd in r:
+            link.calls.drain()
+            look = True
         if lid is not None and lid in r:
-            for closed in events(lid, EV_SW, SW_LID):
+            # gpio-keys carries the lid switch and the lower cover key
+            try:
+                raw = os.read(lid, EVENT.size * 16)
+            except BlockingIOError:
+                raw = b""
+            lid_events = []
+            for i in range(0, len(raw) - EVENT.size + 1, EVENT.size):
+                _, _, t, c, value = EVENT.unpack_from(raw, i)
+                if t == EV_SW and c == SW_LID:
+                    lid_events.append(value)
+                elif (t == EV_KEY and c == KEY_PROG3 and value == 1
+                      and lid_shut and call is not None and link.calls is not None):
+                    log("lower cover key: hang up")
+                    try:
+                        link.calls.hangup(call[0])
+                    except Exception as e:
+                        log("hang up failed:", e)
+            for closed in lid_events:
                 log("lid", "closed" if closed else "opened")
                 lid_changed(bool(closed))
         # A lid event can be missed across suspend (seen 2026-11-09: the
@@ -470,7 +745,14 @@ def main():
                 lid_changed(closed)
         if keys is not None and keys in r:
             for value in events(keys, EV_KEY, KEY_PROG1):
-                if value == 1:
+                if (value == 1 and call is not None and call[1] == MM_RINGING_IN
+                        and link.calls is not None):
+                    log("upper cover key: answer")
+                    try:
+                        link.calls.accept(call[0])
+                    except Exception as e:
+                        log("answer failed:", e)
+                elif value == 1:
                     log("side key: cover display on")
                     link.wake()
         if link.fd in r:
@@ -487,13 +769,36 @@ def main():
         if woke and link.revive():
             woke = False            # the STM32 was reset: start over
             start = time.monotonic()
+            if shown != CALL_IDLE:
+                shown = -1          # show the call again
+                look = True
         now = time.monotonic()
+        if link.calls is not None and look:
+            look = False
+            call = link.calls.current()
+            link.ringing = call[0] if call and call[1] == MM_RINGING_IN else None
+            want = COVER_ACTION[call[1]] if call else CALL_IDLE
+            if want != shown and (lid_shut or want == CALL_IDLE):
+                if want == CALL_INCOMING:
+                    link.wake()
+                # Stock codi-app ends a call with CallInfo action 0 carrying
+                # the same number, then MTKDataChangeAlert(1, 0); an idle
+                # message without the number leaves the call timer running.
+                number = call[2] if call else shown_number
+                log("cover call display %d -> %d" % (shown, want))
+                link.send(MTK_CALL_INFO, u32(0) + u32(want) + cstr("0") + cstr(number)
+                          + cstr(number) + u32(0))
+                if want == CALL_IDLE:
+                    link.send(MTK_DATA_CHANGE_ALERT, u32(1) + u32(0))
+                shown = want
+                shown_number = number if want != CALL_IDLE else ""
         if not woke and now - start > 3:
             link.wake()
             right_usb(link)
             woke = True
         if now >= next_tick:
             next_tick = now + 60
+            look = True             # in case a signal was missed (suspend)
             link.send(INFO_DATETIME, time_payload())
             bat = battery_payload()
             if bat != last_bat:
