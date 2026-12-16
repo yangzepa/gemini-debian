@@ -1052,6 +1052,8 @@ def main():
         # transmitter check. Otherwise nothing is due before the next tick.
         wait = 5 if (lid_shut is not False or not woke or link.outq()) else \
             max(1.0, next_tick - time.monotonic())
+        if not woke:
+            wait = min(wait, max(0.1, start + 3.1 - time.monotonic()))
         if held:
             wait = max(0.0, min(held.values()) - time.monotonic())
         soon = addons(link, "wait")
@@ -1146,7 +1148,16 @@ def main():
                 shown = -1          # show the call again
                 look = True
         now = time.monotonic()
-        if link.calls is not None and look:
+        if not woke and now - start > 3:
+            link.wake()
+            right_usb(link)
+            addons(link, "started", lid_shut)
+            woke = True
+        # Not before the STM32 is up: right after its reset (revive, above) it
+        # sits in its boot loader for about a second and drops what it is sent.
+        # A call shown then was lost and never sent again, the cover stayed
+        # dark and the silver key did nothing (incoming call on 2026-12-11).
+        if link.calls is not None and look and woke:
             look = False
             call = link.calls.current()
             link.call = call
@@ -1168,11 +1179,6 @@ def main():
                     link.audio = {"speaker": 0, "mute": 0}   # cosmo-voice starts each call so
                 shown = want
                 shown_number = number if want != CALL_IDLE else ""
-        if not woke and now - start > 3:
-            link.wake()
-            right_usb(link)
-            addons(link, "started", lid_shut)
-            woke = True
         if now >= next_tick:
             next_tick = now + 60
             look = True             # in case a signal was missed (suspend)
